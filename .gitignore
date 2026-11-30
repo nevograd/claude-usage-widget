@@ -1,0 +1,10 @@
+# Сборка
+build/
+
+# macOS / Xcode
+.DS_Store
+xcuserdata/
+*.xcuserstate
+
+# Локальные настройки Claude Code
+.claude/
