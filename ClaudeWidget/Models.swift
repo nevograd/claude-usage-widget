@@ -104,16 +104,37 @@ enum ISODate {
 enum ClaudeAPI {
     static func fetch() async -> UsageEntry {
         // 1. Keychain (claude auth login) — автоматически, без конфига
-        if let tok = KeychainReader.oauthToken(),
-           let e = await fetchOAuth(tok) { return e }
-
         // 2. Ручной конфиг ~/.claude/claude-usage-widget.json
+        var tokens: [String] = []
+        if let tok = KeychainReader.oauthToken() { tokens.append(tok) }
         if let data = try? Data(contentsOf: ConfigLocation.config),
            let cfg  = try? JSONDecoder().decode(WidgetConfig.self, from: data),
-           let tok = cfg.oauthToken, !tok.isEmpty,
-           let e = await fetchOAuth(tok) { return e }
+           let tok = cfg.oauthToken, !tok.isEmpty, !tokens.contains(tok) { tokens.append(tok) }
 
-        return err("Токен не найден.\nВойди через «claude auth login»\nили укажи токен в настройках.")
+        // Если ни один токен не сработал, показываем причину по первому
+        // (из Связки ключей): она актуальнее ручного токена.
+        var firstError: String?
+        for tok in tokens {
+            switch await fetchOAuth(tok) {
+            case .success(let e): return e
+            case .failure(let f): firstError = firstError ?? f.message
+            }
+        }
+        return err(firstError ?? "Токен не найден.\nВойди через «claude auth login»\nили укажи токен в настройках.")
+    }
+
+    struct FetchError: Error {
+        let message: String
+        static func http(_ code: Int) -> FetchError {
+            switch code {
+            case 401, 403:
+                return FetchError(message: "Токен не принят (HTTP \(code)).\nВойди заново: «claude auth login».")
+            case 429:
+                return FetchError(message: "Слишком частые запросы (HTTP 429).\nДанные обновятся позже.")
+            default:
+                return FetchError(message: "API ответил HTTP \(code).")
+            }
+        }
     }
 
     private static func err(_ msg: String) -> UsageEntry {
@@ -121,8 +142,9 @@ enum ClaudeAPI {
                    weekly: nil, weeklyResetsAt: nil, models: [], surfaces: [], error: msg)
     }
 
-    private static func fetchOAuth(_ token: String) async -> UsageEntry? {
-        guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage") else { return nil }
+    private static func fetchOAuth(_ token: String) async -> Result<UsageEntry, FetchError> {
+        guard let url = URL(string: "https://api.anthropic.com/api/oauth/usage")
+        else { return .failure(FetchError(message: "Неверный адрес API.")) }
         var req = URLRequest(url: url, timeoutInterval: 10)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json",  forHTTPHeaderField: "Accept")
@@ -131,11 +153,14 @@ enum ClaudeAPI {
         return await perform(req)
     }
 
-    private static func perform(_ req: URLRequest) async -> UsageEntry? {
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              (resp as? HTTPURLResponse)?.statusCode == 200
-        else { return nil }
-        return parse(data)
+    private static func perform(_ req: URLRequest) async -> Result<UsageEntry, FetchError> {
+        guard let (data, resp) = try? await URLSession.shared.data(for: req)
+        else { return .failure(FetchError(message: "Нет связи с api.anthropic.com.")) }
+        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard code == 200 else { return .failure(.http(code)) }
+        guard let e = parse(data)
+        else { return .failure(FetchError(message: "Не удалось разобрать ответ API.")) }
+        return .success(e)
     }
 
     /// Разбор ответа /usage. Новые поля (`limits`, `seven_day_breakdown`) читаются
@@ -219,22 +244,23 @@ enum ClaudeAPI {
 // MARK: - Menu bar title
 
 enum MenuBarTitle {
-    /// "8%" или "8 · 34%" (5h · неделя); цвета — по уровню каждого лимита.
+    /// "8%" или "8% (34)": 5h крупно, неделя мелким шрифтом в скобках;
+    /// цвета — по уровню каждого лимита.
     static func make(_ e: UsageEntry, colored: Bool, showWeekly: Bool) -> NSAttributedString? {
         guard let five = e.fiveHour else { return nil }
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        let main = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        let small = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         let s = NSMutableAttributedString()
-        func part(_ text: String, _ pct: Int?) {
+        func part(_ text: String, _ font: NSFont, _ pct: Int?) {
             var a: [NSAttributedString.Key: Any] = [.font: font]
             if colored, let pct { a[.foregroundColor] = NSColor(Color.usage(pct)) }
             s.append(NSAttributedString(string: text, attributes: a))
         }
+        part("\(five)%", main, five)
         if showWeekly, let week = e.weekly {
-            part("\(five)", five)
-            part(" · ", nil)
-            part("\(week)%", week)
-        } else {
-            part("\(five)%", five)
+            part(" (", small, nil)
+            part("\(week)", small, week)
+            part(")", small, nil)
         }
         return s
     }
@@ -307,7 +333,7 @@ final class AppSettings: ObservableObject {
         if d.object(forKey: "refreshMinutes") == nil { d.set(5, forKey: "refreshMinutes") }
         if d.object(forKey: "notifyThreshold") == nil { d.set(80, forKey: "notifyThreshold") }
         if d.object(forKey: "coloredIcon") == nil { d.set(true, forKey: "coloredIcon") }
-        if d.object(forKey: "showWeeklyInMenu") == nil { d.set(true, forKey: "showWeeklyInMenu") }
+        if d.object(forKey: "showWeeklyInMenu") == nil { d.set(false, forKey: "showWeeklyInMenu") }
         refreshMinutes       = d.integer(forKey: "refreshMinutes")
         notificationsEnabled = d.bool(forKey: "notificationsEnabled")
         notifyThreshold      = d.integer(forKey: "notifyThreshold")

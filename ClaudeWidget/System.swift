@@ -1,6 +1,5 @@
 import Foundation
 import AppKit
-import Security
 
 // MARK: - Home helper
 
@@ -11,7 +10,10 @@ private func homeDir() -> String {
 
 // MARK: - Keychain reader
 // Reads the OAuth token that `claude auth login` stores automatically.
-// Shows a one-time system permission dialog; after "Always allow" it's silent.
+// Goes through /usr/bin/security instead of SecItemCopyMatching: Claude Code
+// writes the entry with that tool, so it is already trusted and macOS shows no
+// dialog. Direct access was tied to the app's ad-hoc signature, and every
+// rebuild silently lost it.
 
 enum KeychainReader {
     // Known service names Claude Code uses across versions
@@ -20,7 +22,6 @@ enum KeychainReader {
     private static let fallbackServices = ["claude.ai", "@anthropic-ai/claude-code"]
 
     /// Returns the OAuth access token from the system Keychain, or nil if not found.
-    /// Shows a one-time macOS permission dialog — click "Always Allow".
     static func oauthToken() -> String? {
         // Try with the system username as account (most common)
         let username = NSUserName()
@@ -34,17 +35,27 @@ enum KeychainReader {
         return nil
     }
 
+    /// Password of a generic Keychain item via `security find-generic-password -w`.
+    private static func readSecret(service: String, account: String?) -> Data? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        var args = ["find-generic-password", "-s", service]
+        if let account { args += ["-a", account] }
+        p.arguments = args + ["-w"]
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard p.terminationStatus == 0 else { return nil }
+        var trimmed = data
+        while let last = trimmed.last, last == 0x0A || last == 0x0D { trimmed.removeLast() }
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
     private static func readToken(service: String, account: String?) -> String? {
-        var query: [CFString: Any] = [
-            kSecClass:       kSecClassGenericPassword,
-            kSecAttrService: service,
-            kSecReturnData:  true,
-            kSecMatchLimit:  kSecMatchLimitOne,
-        ]
-        if let account { query[kSecAttrAccount] = account }
-        var item: AnyObject?
-        guard SecItemCopyMatching(query as CFDictionary, &item) == errSecSuccess,
-              let data = item as? Data else { return nil }
+        guard let data = readSecret(service: service, account: account) else { return nil }
 
         // The stored value may be JSON or a raw token string.
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {

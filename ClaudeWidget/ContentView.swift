@@ -177,27 +177,15 @@ func formatTokens(_ n: Int) -> String {
     return "\(n)"
 }
 
-// MARK: - Token usage section (from JSONL)
+// MARK: - Claude Code models (from local JSONL logs)
 
-struct UsageTokensSection: View {
+struct CodeModelsSection: View {
     let report: CostReport
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Токены (JSONL)")
-                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
-                Spacer()
-                Text("Claude Code").font(.system(size: 8)).foregroundStyle(.tertiary)
-            }
-            HStack(spacing: 0) {
-                stat("Сегодня", formatTokens(report.tokensToday.total))
-                Divider().frame(height: 26).opacity(0.3)
-                stat("30 дней", formatTokens(report.tokens30d.total))
-            }
-            if report.daily.count > 1 {
-                TokenBars(daily: report.daily)
-            }
+            Text("Модели Claude Code (30д)")
+                .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
             ForEach(report.byModel) { m in
                 HStack {
                     Text(m.id).font(.system(size: 10, weight: .medium))
@@ -211,34 +199,6 @@ struct UsageTokensSection: View {
         }
         .padding(10)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
-    }
-
-    private func stat(_ label: String, _ value: String) -> some View {
-        VStack(spacing: 2) {
-            Text(value).font(.system(size: 15, weight: .bold, design: .rounded))
-            Text(label).font(.system(size: 9)).foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity)
-    }
-}
-
-// MARK: - Daily token bars
-
-struct TokenBars: View {
-    let daily: [DayTokens]
-    private var recent: [DayTokens] { Array(daily.suffix(14)) }
-    private var maxTokens: Double { Double(max(recent.map(\.tokens).max() ?? 1, 1)) }
-
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 2) {
-            ForEach(recent) { d in
-                RoundedRectangle(cornerRadius: 1.5)
-                    .fill(Color.accentColor.opacity(0.7))
-                    .frame(height: max(2, CGFloat(Double(d.tokens) / maxTokens) * 32))
-            }
-        }
-        .frame(height: 32)
-        .frame(maxWidth: .infinity, alignment: .bottom)
     }
 }
 
@@ -481,8 +441,8 @@ struct PopoverView: View {
                 if model.entry.surfaces.contains(where: { $0.share > 0 || $0.ofLimit > 0 }) {
                     WeekBreakdown(surfaces: model.entry.surfaces)
                 }
-                if model.cost.hasData {
-                    UsageTokensSection(report: model.cost)
+                if !model.cost.byModel.isEmpty {
+                    CodeModelsSection(report: model.cost)
                 }
                 if model.history.snapshots.count > 1 {
                     HistoryChart(snapshots: model.history.snapshots)
@@ -565,7 +525,7 @@ struct SettingsView: View {
                 }
                 .toggleStyle(.switch).controlSize(.mini)
                 Toggle(isOn: $settings.showWeeklyInMenu) {
-                    Text("Недельный % в меню (5h · 7d)").font(.system(size: 11))
+                    Text("Недельный % в меню (в скобках)").font(.system(size: 11))
                 }
                 .toggleStyle(.switch).controlSize(.mini)
             }
