@@ -21,21 +21,40 @@ enum KeychainReader {
     private static let primaryService = "Claude Code-credentials"
     private static let fallbackServices = ["claude.ai", "@anthropic-ai/claude-code"]
 
+    /// OAuth token from the Keychain plus its expiry, when Claude Code stores one.
+    struct Credentials: Sendable {
+        let token: String
+        let expiresAt: Date?
+        var isExpired: Bool { expiresAt.map { $0 < Date() } ?? false }
+    }
+
     /// Returns the OAuth access token from the system Keychain, or nil if not found.
-    static func oauthToken() -> String? {
+    static func oauthToken() -> String? { credentials()?.token }
+
+    /// Token and expiry from the Keychain, or nil if not found.
+    /// Blocks for up to `timeout` seconds per lookup: call it off the main thread.
+    static func credentials() -> Credentials? {
+        // After a timed-out `security` call the Keychain is likely locked or
+        // waiting for a password; skip it for a while instead of hanging again.
+        if let until = cooldown.value, until > Date() { return nil }
         // Try with the system username as account (most common)
         let username = NSUserName()
-        if let t = readToken(service: primaryService, account: username) { return t }
+        if let c = readCredentials(service: primaryService, account: username) { return c }
         // Try without account constraint (catches different usernames)
-        if let t = readToken(service: primaryService, account: nil) { return t }
+        if let c = readCredentials(service: primaryService, account: nil) { return c }
         // Fallbacks
         for svc in fallbackServices {
-            if let t = readToken(service: svc, account: nil) { return t }
+            if let c = readCredentials(service: svc, account: nil) { return c }
         }
         return nil
     }
 
+    private static let timeout: TimeInterval = 5
+    private static let cooldownAfterTimeout: TimeInterval = 5 * 60
+    private static let cooldown = Locked<Date?>(nil)
+
     /// Password of a generic Keychain item via `security find-generic-password -w`.
+    /// Gives up after `timeout` seconds: a locked Keychain can block `security`.
     private static func readSecret(service: String, account: String?) -> Data? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
@@ -45,32 +64,74 @@ enum KeychainReader {
         let out = Pipe()
         p.standardOutput = out
         p.standardError = FileHandle.nullDevice
+
+        let exited = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in exited.signal() }
         do { try p.run() } catch { return nil }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
+
+        // Read in the background so a full pipe cannot block the process.
+        let output = Locked(Data())
+        let readDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .utility).async {
+            output.value = out.fileHandleForReading.readDataToEndOfFile()
+            readDone.signal()
+        }
+
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            p.terminate()
+            cooldown.value = Date().addingTimeInterval(cooldownAfterTimeout)
+            return nil
+        }
+        _ = readDone.wait(timeout: .now() + 1)
         guard p.terminationStatus == 0 else { return nil }
-        var trimmed = data
+        var trimmed = output.value
         while let last = trimmed.last, last == 0x0A || last == 0x0D { trimmed.removeLast() }
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func readToken(service: String, account: String?) -> String? {
+    private static func readCredentials(service: String, account: String?) -> Credentials? {
         guard let data = readSecret(service: service, account: account) else { return nil }
 
         // The stored value may be JSON or a raw token string.
         if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-            // { "claudeAiOauth": { "accessToken": "sk-ant-oat01-..." } }
+            // { "claudeAiOauth": { "accessToken": "sk-ant-oat01-...", "expiresAt": 1765000000000 } }
             if let oauth = json["claudeAiOauth"] as? [String: Any],
-               let tok = oauth["accessToken"] as? String, !tok.isEmpty { return tok }
+               let tok = oauth["accessToken"] as? String, !tok.isEmpty {
+                return Credentials(token: tok, expiresAt: expiry(oauth["expiresAt"]))
+            }
             // { "accessToken": "sk-ant-oat01-..." }
-            if let tok = json["accessToken"] as? String, !tok.isEmpty { return tok }
+            if let tok = json["accessToken"] as? String, !tok.isEmpty {
+                return Credentials(token: tok, expiresAt: expiry(json["expiresAt"]))
+            }
             // { "oauthToken": "..." }
-            if let tok = json["oauthToken"] as? String, !tok.isEmpty { return tok }
+            if let tok = json["oauthToken"] as? String, !tok.isEmpty {
+                return Credentials(token: tok, expiresAt: nil)
+            }
         }
         // Raw string token
         if let raw = String(data: data, encoding: .utf8),
-           raw.hasPrefix("sk-ant-") { return raw }
+           raw.hasPrefix("sk-ant-") { return Credentials(token: raw, expiresAt: nil) }
         return nil
+    }
+
+    /// `expiresAt` is stored in milliseconds since 1970; seconds are accepted too.
+    private static func expiry(_ v: Any?) -> Date? {
+        guard let n = v as? NSNumber else { return nil }
+        let d = n.doubleValue
+        guard d.isFinite, d > 0 else { return nil }
+        return Date(timeIntervalSince1970: d > 1e11 ? d / 1000 : d)
+    }
+}
+
+// MARK: - Thread-safe box
+
+final class Locked<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _value: Value
+    init(_ value: Value) { _value = value }
+    var value: Value {
+        get { lock.lock(); defer { lock.unlock() }; return _value }
+        set { lock.lock(); defer { lock.unlock() }; _value = newValue }
     }
 }
 

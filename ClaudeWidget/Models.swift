@@ -102,44 +102,69 @@ enum ISODate {
 // MARK: - API
 
 enum ClaudeAPI {
-    static func fetch() async -> UsageEntry {
+    static func fetch() async -> Result<UsageEntry, FetchError> {
         // 1. Keychain (claude auth login) — автоматически, без конфига
         // 2. Ручной конфиг ~/.claude/claude-usage-widget.json
+        // Чтение Связки ключей может зависнуть на несколько секунд, поэтому не на главном потоке.
+        let keychain = await Task.detached(priority: .utility) { KeychainReader.credentials() }.value
+
         var tokens: [String] = []
-        if let tok = KeychainReader.oauthToken() { tokens.append(tok) }
+        var expiredError: FetchError?
+        if let c = keychain {
+            if c.isExpired {
+                // Запрос с истёкшим токеном всё равно вернёт 401; Claude Code
+                // обновляет токен сам, когда его запускают.
+                expiredError = .expired(c.expiresAt)
+            } else {
+                tokens.append(c.token)
+            }
+        }
         if let data = try? Data(contentsOf: ConfigLocation.config),
            let cfg  = try? JSONDecoder().decode(WidgetConfig.self, from: data),
-           let tok = cfg.oauthToken, !tok.isEmpty, !tokens.contains(tok) { tokens.append(tok) }
+           let tok = cfg.oauthToken, !tok.isEmpty,
+           tok != keychain?.token { tokens.append(tok) }
 
         // Если ни один токен не сработал, показываем причину по первому
         // (из Связки ключей): она актуальнее ручного токена.
-        var firstError: String?
+        var firstError: FetchError? = expiredError
         for tok in tokens {
             switch await fetchOAuth(tok) {
-            case .success(let e): return e
-            case .failure(let f): firstError = firstError ?? f.message
+            case .success(let e): return .success(e)
+            case .failure(let f):
+                // 429 относится ко всему аккаунту: другой токен не поможет.
+                if f.retryAfter != nil { return .failure(f) }
+                firstError = firstError ?? f
             }
         }
-        return err(firstError ?? "Токен не найден.\nВойди через «claude auth login»\nили укажи токен в настройках.")
+        return .failure(firstError ?? FetchError(message: "Токен не найден.\nВойди через «claude auth login»\nили укажи токен в настройках."))
     }
 
     struct FetchError: Error {
         let message: String
-        static func http(_ code: Int) -> FetchError {
+        /// Задан только для HTTP 429: сколько ждать до следующего запроса.
+        var retryAfter: TimeInterval? = nil
+
+        static func http(_ code: Int, retryAfter: TimeInterval? = nil) -> FetchError {
             switch code {
             case 401, 403:
                 return FetchError(message: "Токен не принят (HTTP \(code)).\nВойди заново: «claude auth login».")
             case 429:
-                return FetchError(message: "Слишком частые запросы (HTTP 429).\nДанные обновятся позже.")
+                return FetchError(message: "Слишком частые запросы (HTTP 429).\nДанные обновятся позже.",
+                                  retryAfter: retryAfter ?? 0)
             default:
                 return FetchError(message: "API ответил HTTP \(code).")
             }
         }
-    }
 
-    private static func err(_ msg: String) -> UsageEntry {
-        UsageEntry(date: Date(), fiveHour: nil, fiveHourResetsAt: nil,
-                   weekly: nil, weeklyResetsAt: nil, models: [], surfaces: [], error: msg)
+        static func expired(_ date: Date?) -> FetchError {
+            var when = ""
+            if let date {
+                let f = DateFormatter()
+                f.dateStyle = .short; f.timeStyle = .short
+                when = " (\(f.string(from: date)))"
+            }
+            return FetchError(message: "Токен Claude Code истёк\(when).\nЗапусти claude, он обновит токен.")
+        }
     }
 
     private static func fetchOAuth(_ token: String) async -> Result<UsageEntry, FetchError> {
@@ -156,11 +181,27 @@ enum ClaudeAPI {
     private static func perform(_ req: URLRequest) async -> Result<UsageEntry, FetchError> {
         guard let (data, resp) = try? await URLSession.shared.data(for: req)
         else { return .failure(FetchError(message: "Нет связи с api.anthropic.com.")) }
-        let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-        guard code == 200 else { return .failure(.http(code)) }
+        let http = resp as? HTTPURLResponse
+        let code = http?.statusCode ?? 0
+        guard code == 200 else {
+            let retry = code == 429 ? retryAfter(http?.value(forHTTPHeaderField: "Retry-After")) : nil
+            return .failure(.http(code, retryAfter: retry))
+        }
         guard let e = parse(data)
         else { return .failure(FetchError(message: "Не удалось разобрать ответ API.")) }
         return .success(e)
+    }
+
+    /// `Retry-After`: число секунд или HTTP-дата.
+    static func retryAfter(_ header: String?) -> TimeInterval? {
+        guard let h = header?.trimmingCharacters(in: .whitespaces), !h.isEmpty else { return nil }
+        if let secs = TimeInterval(h) { return max(0, secs) }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.timeZone = TimeZone(identifier: "GMT")
+        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        guard let d = f.date(from: h) else { return nil }
+        return max(0, d.timeIntervalSinceNow)
     }
 
     /// Разбор ответа /usage. Новые поля (`limits`, `seven_day_breakdown`) читаются
@@ -354,20 +395,55 @@ final class UsageModel: ObservableObject {
     let history = UsageHistory()
     let settings = AppSettings()
 
-    /// Called after a successful refresh; AppDelegate hooks notifications here.
+    /// Called after every refresh; AppDelegate hooks notifications here.
     var onUpdate: ((UsageEntry) -> Void)?
 
     /// Time-until-limit projection derived from history snapshots.
     var projection: String? { Projection.timeToLimit(history.snapshots) }
 
-    func refresh() async {
+    /// Ошибка последнего запроса, когда на экране остались прежние данные.
+    @Published var staleError: String?
+    /// Раньше этого момента API не опрашивается (после HTTP 429).
+    @Published private(set) var backoffUntil: Date = .distantPast
+    private var rateLimitStreak = 0
+    private var lastAttempt: Date = .distantPast
+
+    /// - Parameter minInterval: не обращаться к API, если прошлый запрос был
+    ///   меньше стольких секунд назад (для открытия попапа).
+    func refresh(minInterval: TimeInterval = 0) async {
         if isLoading { return }
+        let now = Date()
+        if now < backoffUntil { return }
+        if now.timeIntervalSince(lastAttempt) < minInterval { return }
+        lastAttempt = now
         isLoading = true
-        let e = await ClaudeAPI.fetch()
-        entry = e
-        if e.error == nil { history.record(e) }
+        let result = await ClaudeAPI.fetch()
+        switch result {
+        case .success(let e):
+            entry = e
+            staleError = nil
+            rateLimitStreak = 0
+            backoffUntil = .distantPast
+            history.record(e)
+        case .failure(let f):
+            if let retry = f.retryAfter {
+                // Ждём не меньше Retry-After и удваиваем паузу при повторных 429:
+                // 1, 2, 4… минуты, но не больше 30.
+                rateLimitStreak += 1
+                let backoff = min(30 * 60, 60 * pow(2, Double(rateLimitStreak - 1)))
+                backoffUntil = Date().addingTimeInterval(max(retry, backoff))
+            }
+            if entry.hasData {
+                // Прежние данные остаются на экране, ошибка показывается рядом.
+                staleError = f.message
+            } else {
+                entry = UsageEntry(date: Date(), fiveHour: nil, fiveHourResetsAt: nil,
+                                   weekly: nil, weeklyResetsAt: nil, models: [], surfaces: [],
+                                   error: f.message)
+            }
+        }
         isLoading = false
-        onUpdate?(e)
+        onUpdate?(entry)
         await analyzeCost()
     }
 
