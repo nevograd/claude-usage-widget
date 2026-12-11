@@ -65,6 +65,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             .store(in: &cancellables)
 
+        // Во сне Mac таймер не срабатывает: после пробуждения данные устаревшие.
+        // Сеть поднимается не сразу, поэтому обновляемся с небольшой задержкой.
+        NSWorkspace.shared.notificationCenter
+            .publisher(for: NSWorkspace.didWakeNotification)
+            .sink { [weak self] _ in
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    await self?.model.refresh()
+                }
+            }
+            .store(in: &cancellables)
+
         scheduleTimer(minutes: model.settings.refreshMinutes)
         Task { await model.refresh() }
     }
@@ -171,7 +183,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             popover.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
             popover.contentViewController?.view.window?.makeKey()
-            Task { await model.refresh() }
+            // Не чаще раза в минуту: попап часто открывают подряд.
+            Task { await model.refresh(minInterval: 60) }
         }
     }
 }

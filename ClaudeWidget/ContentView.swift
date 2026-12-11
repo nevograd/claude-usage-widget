@@ -411,6 +411,10 @@ struct PopoverView: View {
                     .font(.largeTitle).foregroundStyle(.yellow)
                 Text(err).font(.system(size: 11)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
+                if model.backoffUntil > Date() {
+                    Text("Следующий запрос в \(model.backoffUntil.formatted(date: .omitted, time: .shortened))")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
                 Button("Открыть настройки") {
                     withAnimation { showSettings = true }
                 }
@@ -425,6 +429,10 @@ struct PopoverView: View {
             .padding(40).frame(maxWidth: .infinity)
         } else {
             VStack(spacing: 10) {
+                if let stale = model.staleError {
+                    StaleBanner(message: stale, dataDate: model.entry.date,
+                                retryAt: model.backoffUntil > Date() ? model.backoffUntil : nil)
+                }
                 HStack(spacing: 10) {
                     GaugeCard(label: "5h окно", pct: model.entry.fiveHour ?? 0,
                               resetsAt: model.entry.fiveHourResetsAt)
@@ -612,5 +620,35 @@ struct SettingsView: View {
                 .font(.system(size: 9, weight: .bold)).foregroundStyle(.tertiary)
             content()
         }
+    }
+}
+
+// MARK: - Stale data banner
+
+/// Плашка над кольцами, когда обновить данные не удалось и показаны прежние.
+struct StaleBanner: View {
+    let message: String
+    let dataDate: Date
+    let retryAt: Date?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 11)).foregroundStyle(.yellow)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Данные от \(dataDate.formatted(date: .omitted, time: .shortened))")
+                    .font(.system(size: 11, weight: .semibold))
+                Text(message.replacingOccurrences(of: "\n", with: " "))
+                    .font(.system(size: 10)).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let retryAt {
+                    Text("Следующий запрос в \(retryAt.formatted(date: .omitted, time: .shortened))")
+                        .font(.system(size: 10)).foregroundStyle(.tertiary)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(8)
+        .background(Color.yellow.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
     }
 }
