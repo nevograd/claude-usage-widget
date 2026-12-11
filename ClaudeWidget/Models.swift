@@ -63,12 +63,45 @@ struct UsageEntry {
     let models: [ModelUsage]
     let surfaces: [SurfaceUsage]
     let error: String?
+    /// Extra usage (оплата сверх подписки), если включено у аккаунта.
+    var extra: ExtraUsage? = nil
 
     static let empty = UsageEntry(date: .distantPast, fiveHour: nil, fiveHourResetsAt: nil,
                                   weekly: nil, weeklyResetsAt: nil, models: [], surfaces: [],
                                   error: nil)
 
     var hasData: Bool { fiveHour != nil || weekly != nil }
+}
+
+/// `extra_usage` из ответа /usage. Суммы приходят в центах.
+struct ExtraUsage {
+    let usedCents: Double
+    /// Месячный лимит; nil, если лимит не задан.
+    let limitCents: Double?
+    let currency: String?
+
+    var percent: Int? {
+        guard let l = limitCents, l > 0 else { return nil }
+        return Int((usedCents / l * 100).rounded())
+    }
+
+    /// Остаток лимита, поделённый на оставшиеся дни месяца (включая сегодня).
+    var dailyBudgetCents: Double? {
+        guard let l = limitCents else { return nil }
+        let cal = Calendar.current
+        let now = Date()
+        guard let range = cal.range(of: .day, in: .month, for: now) else { return nil }
+        let daysLeft = range.count - cal.component(.day, from: now) + 1
+        return max(0, l - usedCents) / Double(max(1, daysLeft))
+    }
+
+    func format(_ cents: Double) -> String {
+        let f = NumberFormatter()
+        f.numberStyle = .currency
+        f.currencyCode = currency ?? "USD"
+        f.maximumFractionDigits = 2
+        return f.string(from: NSNumber(value: cents / 100)) ?? String(format: "%.2f", cents / 100)
+    }
 }
 
 // MARK: - History snapshot
@@ -233,7 +266,8 @@ enum ClaudeAPI {
             weeklyResetsAt:   ISODate.parse(usage.seven_day?.resets_at),
             models: models,
             surfaces: surfaces(raw["seven_day_breakdown"]),
-            error: nil
+            error: nil,
+            extra: extraUsage(raw["extra_usage"])
         )
     }
 
@@ -261,6 +295,19 @@ enum ClaudeAPI {
             guard seen.insert(name).inserted else { return nil }
             return ModelUsage(id: name, pct: pct, resetsAt: ISODate.parse(l["resets_at"] as? String))
         }
+    }
+
+    /// `extra_usage`: показываем, только если оплата сверх подписки включена.
+    private static func extraUsage(_ v: Any?) -> ExtraUsage? {
+        guard let d = v as? [String: Any],
+              (d["is_enabled"] as? Bool) == true else { return nil }
+        func num(_ k: String) -> Double? {
+            guard let n = d[k] as? NSNumber, n.doubleValue.isFinite else { return nil }
+            return n.doubleValue
+        }
+        return ExtraUsage(usedCents: num("used_credits") ?? 0,
+                          limitCents: num("monthly_limit"),
+                          currency: d["currency"] as? String)
     }
 
     /// `seven_day_breakdown.rows[]` — на что ушла неделя.
@@ -406,8 +453,13 @@ final class UsageModel: ObservableObject {
     /// Called after every refresh; AppDelegate hooks notifications here.
     var onUpdate: ((UsageEntry) -> Void)?
 
-    /// Time-until-limit projection derived from history snapshots.
-    var projection: String? { Projection.timeToLimit(history.snapshots) }
+    /// Прогнозы по истории замеров: 5-часовое окно и неделя.
+    var fiveHourForecast: Forecast? {
+        Projection.forecast(history.snapshots, window: .fiveHour, resetsAt: entry.fiveHourResetsAt)
+    }
+    var weeklyForecast: Forecast? {
+        Projection.forecast(history.snapshots, window: .weekly, resetsAt: entry.weeklyResetsAt)
+    }
 
     /// Ошибка последнего запроса, когда на экране остались прежние данные.
     @Published var staleError: String?
