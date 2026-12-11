@@ -302,32 +302,75 @@ enum CostAnalyzer {
 
 // MARK: - Burn-rate projection (from in-app history snapshots)
 
-enum Projection {
-    /// Estimate time until the 5h window hits 100%, based on recent slope.
-    /// Returns nil when usage is flat/declining or data is insufficient.
-    static func timeToLimit(_ snapshots: [UsageSnapshot]) -> String? {
-        guard let current = snapshots.last, current.fiveHour < 100 else { return nil }
+/// Прогноз по одному окну лимита (5h или 7d) при текущем темпе.
+struct Forecast {
+    /// Последний замер и его время.
+    let current: Int
+    let measuredAt: Date
+    /// Темп расхода, % в час.
+    let slopePerHour: Double
+    /// Время сброса окна, если известно.
+    let resetsAt: Date?
 
-        // Take points since the most recent reset (a drop in fiveHour), within last 2h.
-        let twoHoursAgo = current.date.addingTimeInterval(-2 * 3600)
-        var recent = snapshots.filter { $0.date >= twoHoursAgo }
+    /// Когда при этом темпе будет 100 %.
+    var limitAt: Date {
+        measuredAt.addingTimeInterval(Double(100 - current) / slopePerHour * 3600)
+    }
+    /// Сколько процентов будет к сбросу (может быть больше 100).
+    var percentAtReset: Int? {
+        guard let r = resetsAt else { return nil }
+        let hours = max(0, r.timeIntervalSince(measuredAt)) / 3600
+        return Int((Double(current) + slopePerHour * hours).rounded())
+    }
+    /// Лимит закончится раньше сброса (или сброс неизвестен).
+    var runsOutBeforeReset: Bool {
+        guard let r = resetsAt else { return true }
+        return limitAt < r
+    }
+}
+
+enum Projection {
+    enum Window {
+        case fiveHour, weekly
+        /// За какой отрезок истории считается темп.
+        var lookback: TimeInterval { self == .fiveHour ? 2 * 3600 : 24 * 3600 }
+        /// Минимальный отрезок, по которому темпу можно верить.
+        var minSpan: TimeInterval { self == .fiveHour ? 72 : 2 * 3600 }
+        /// Темп ниже этого (% в час) считаем «расхода нет».
+        var minSlope: Double { self == .fiveHour ? 0.5 : 0.05 }
+    }
+
+    /// Прогноз для окна по истории замеров. nil, если расход не растёт или данных мало.
+    static func forecast(_ snapshots: [UsageSnapshot], window: Window, resetsAt: Date?) -> Forecast? {
+        func value(_ s: UsageSnapshot) -> Int { window == .fiveHour ? s.fiveHour : s.weekly }
+        guard let current = snapshots.last, value(current) < 100 else { return nil }
+
+        // Точки после последнего сброса (падения значения) в пределах lookback.
+        let since = current.date.addingTimeInterval(-window.lookback)
+        var recent = snapshots.filter { $0.date >= since }
         if let lastDropIdx = recent.indices.dropFirst().last(where: {
-            recent[$0].fiveHour < recent[$0 - 1].fiveHour - 2
+            value(recent[$0]) < value(recent[$0 - 1]) - 2
         }) {
             recent = Array(recent[lastDropIdx...])
         }
         guard recent.count >= 2,
               let first = recent.first, let last = recent.last else { return nil }
 
-        let dtHours = last.date.timeIntervalSince(first.date) / 3600
-        guard dtHours > 0.02 else { return nil }   // need a meaningful span
-        let slope = Double(last.fiveHour - first.fiveHour) / dtHours   // %/hour
-        guard slope > 0.5 else { return nil }
+        let dt = last.date.timeIntervalSince(first.date)
+        guard dt >= window.minSpan else { return nil }
+        let slope = Double(value(last) - value(first)) / (dt / 3600)   // %/час
+        guard slope > window.minSlope else { return nil }
 
-        let hoursLeft = Double(100 - last.fiveHour) / slope
-        guard hoursLeft.isFinite, hoursLeft >= 0 else { return nil }
+        guard slope.isFinite else { return nil }
+        return Forecast(current: value(last), measuredAt: last.date,
+                        slopePerHour: slope, resetsAt: resetsAt)
+    }
 
-        let h = Int(hoursLeft), m = Int((hoursLeft - Double(h)) * 60)
+    /// «1ч 20м», «45м», «2д 3ч».
+    static func duration(_ seconds: TimeInterval) -> String {
+        let s = max(0, Int(seconds))
+        let d = s / 86400, h = (s % 86400) / 3600, m = (s % 3600) / 60
+        if d > 0 { return "\(d)д \(h)ч" }
         return h > 0 ? "\(h)ч \(m)м" : "\(m)м"
     }
 }
