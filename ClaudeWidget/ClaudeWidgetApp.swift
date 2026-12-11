@@ -144,10 +144,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func updateButton(_ entry: UsageEntry) {
         guard let btn = statusItem.button else { return }
-        btn.toolTip = MenuBarTitle.tooltip(entry)
+        btn.toolTip = MenuBarTitle.tooltip(entry, staleError: model.staleError)
         guard let title = MenuBarTitle.make(entry,
                                             colored: model.settings.coloredIcon,
-                                            showWeekly: model.settings.showWeeklyInMenu) else {
+                                            showWeekly: model.settings.showWeeklyInMenu,
+                                            stale: model.staleError != nil) else {
             btn.attributedTitle = NSAttributedString(string: "")
             btn.title = ""
             btn.image = NSImage(systemSymbolName: "chart.bar.fill",

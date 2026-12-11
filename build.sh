@@ -62,8 +62,9 @@ rm -rf "/Applications/ClaudeWidget.app"
 cp -rf "$APP" "/Applications/ClaudeWidget.app"
 
 info "Запускаю..."
-# Убиваем старый процесс если запущен
-pkill -f "ClaudeWidget" 2>/dev/null || true
+# Останавливаем старый процесс по точному имени: с -f pkill задел бы
+# и любой процесс, в аргументах которого есть путь к этой папке
+pkill -x ClaudeWidget 2>/dev/null || true
 sleep 0.5
 open "/Applications/ClaudeWidget.app"
 
