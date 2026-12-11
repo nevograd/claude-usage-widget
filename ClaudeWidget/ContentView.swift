@@ -6,6 +6,8 @@ struct ArcProgress: View {
     let pct: Int
     let size: CGFloat
     let lineWidth: CGFloat
+    /// Какая доля окна уже прошла (0…1): отметка на кольце для сравнения с расходом.
+    var elapsed: Double? = nil
 
     var body: some View {
         ZStack {
@@ -19,6 +21,15 @@ struct ArcProgress: View {
                 )
                 .rotationEffect(.degrees(-90))
                 .animation(.easeOut(duration: 0.6), value: pct)
+            if let e = elapsed {
+                // Отметка «сколько времени окна прошло»: если дуга расхода
+                // ушла дальше неё, лимит тратится быстрее равномерного темпа.
+                Circle()
+                    .trim(from: max(0, e - 0.006), to: min(1, e + 0.006))
+                    .stroke(Color.primary.opacity(0.85),
+                            style: StrokeStyle(lineWidth: lineWidth + 4, lineCap: .butt))
+                    .rotationEffect(.degrees(-90))
+            }
             VStack(spacing: 1) {
                 Text("\(pct)")
                     .font(.system(size: size * 0.28, weight: .heavy, design: .rounded))
@@ -74,13 +85,35 @@ struct GaugeCard: View {
     let label: String
     let pct: Int
     let resetsAt: Date?
+    /// Длина окна: 5 часов или 7 дней.
+    let window: TimeInterval
+
+    /// Доля окна, которая уже прошла, по времени сброса.
+    private var elapsed: Double? {
+        guard let r = resetsAt else { return nil }
+        let left = r.timeIntervalSinceNow
+        guard left > 0, left <= window else { return nil }
+        return 1 - left / window
+    }
+
+    /// Насколько расход опережает равномерный темп, в процентных пунктах.
+    private var ahead: Int? {
+        guard let e = elapsed else { return nil }
+        return pct - Int((e * 100).rounded())
+    }
 
     var body: some View {
         VStack(spacing: 8) {
-            ArcProgress(pct: pct, size: 84, lineWidth: 8)
+            ArcProgress(pct: pct, size: 84, lineWidth: 8, elapsed: elapsed)
             Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(.secondary)
             ResetLabel(resetsAt: resetsAt, fontSize: 9)
+            if let a = ahead {
+                Text(a > 5 ? "быстрее темпа на \(a)%" : a < -5 ? "запас \(-a)%" : "в темпе")
+                    .font(.system(size: 9))
+                    .foregroundStyle(a > 5 ? Color.usage(min(100, 75 + a)) : Color.secondary)
+            }
         }
+        .help(elapsed.map { "Прошло \(Int(($0 * 100).rounded()))% окна, израсходовано \(pct)%. Отметка на кольце показывает равномерный темп." } ?? "")
         .frame(maxWidth: .infinity)
         .padding(.vertical, 12)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
@@ -147,25 +180,54 @@ struct HistoryChart: View {
 
 // MARK: - Projection banner
 
-struct ProjectionBanner: View {
-    let text: String
-    let pct: Int
+struct ForecastBanner: View {
+    let title: String
+    let forecast: Forecast
+
+    private static func time(_ d: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "ru_RU")
+        f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "EEE HH:mm"
+        return f.string(from: d)
+    }
+
+    /// Цвет по тому, сколько будет к сбросу.
+    private var level: Int {
+        forecast.runsOutBeforeReset ? 100 : min(100, forecast.percentAtReset ?? 0)
+    }
+
+    private var message: Text {
+        let bold = Font.system(size: 10, weight: .bold, design: .monospaced)
+        let limitAt = forecast.limitAt
+        if forecast.runsOutBeforeReset {
+            var t = Text("\(title): лимит кончится в ") + Text(Self.time(limitAt)).font(bold)
+            if let r = forecast.resetsAt {
+                t = t + Text(", за ") + Text(Projection.duration(r.timeIntervalSince(limitAt))).font(bold)
+                    + Text(" до сброса")
+            } else {
+                t = t + Text(" (через ") + Text(Projection.duration(limitAt.timeIntervalSinceNow)).font(bold)
+                    + Text(")")
+            }
+            return t
+        }
+        let atReset = forecast.percentAtReset ?? 0
+        return Text("\(title): к сбросу будет ~") + Text("\(atReset)%").font(bold) + Text(", лимита хватит")
+    }
 
     var body: some View {
         HStack(spacing: 6) {
-            Image(systemName: "gauge.with.dots.needle.67percent")
+            Image(systemName: forecast.runsOutBeforeReset
+                  ? "exclamationmark.circle.fill" : "gauge.with.dots.needle.67percent")
                 .font(.system(size: 12))
-                .foregroundStyle(Color.usage(pct))
-            Text("При текущем темпе лимит через ")
-                .font(.system(size: 10)) +
-            Text(text)
-                .font(.system(size: 10, weight: .bold, design: .monospaced))
-            Spacer()
+                .foregroundStyle(Color.usage(level))
+            message.font(.system(size: 10))
+            Spacer(minLength: 0)
         }
         .foregroundStyle(.secondary)
         .padding(.horizontal, 10).padding(.vertical, 8)
         .frame(maxWidth: .infinity)
-        .background(RoundedRectangle(cornerRadius: 8).fill(Color.usage(pct).opacity(0.12)))
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.usage(level).opacity(0.12)))
+        .help("Темп за последнее время: \(String(format: "%.1f", forecast.slopePerHour))% в час")
     }
 }
 
@@ -195,6 +257,44 @@ struct CodeModelsSection: View {
                     Text(formatTokens(m.tokens.total))
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
                 }
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(0.05)))
+    }
+}
+
+// MARK: - Extra usage
+
+struct ExtraUsageSection: View {
+    let extra: ExtraUsage
+
+    var body: some View {
+        VStack(spacing: 6) {
+            HStack {
+                Text("Extra usage (месяц)").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                Spacer()
+                if let p = extra.percent {
+                    Text("\(p)%")
+                        .font(.system(size: 11, weight: .bold, design: .rounded))
+                        .foregroundStyle(Color.usage(p))
+                }
+            }
+            HStack {
+                Text(extra.format(extra.usedCents)).font(.system(size: 11, weight: .medium))
+                if let l = extra.limitCents {
+                    Text("из \(extra.format(l))").font(.system(size: 10)).foregroundStyle(.secondary)
+                } else {
+                    Text("без лимита").font(.system(size: 10)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if let daily = extra.dailyBudgetCents {
+                    Text("\(extra.format(daily))/день до конца месяца")
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+            }
+            if let p = extra.percent {
+                MeterBar(pct: min(100, p))
             }
         }
         .padding(10)
@@ -435,16 +535,24 @@ struct PopoverView: View {
                 }
                 HStack(spacing: 10) {
                     GaugeCard(label: "5h окно", pct: model.entry.fiveHour ?? 0,
-                              resetsAt: model.entry.fiveHourResetsAt)
+                              resetsAt: model.entry.fiveHourResetsAt, window: 5 * 3600)
                     GaugeCard(label: "7d неделя", pct: model.entry.weekly ?? 0,
-                              resetsAt: model.entry.weeklyResetsAt)
+                              resetsAt: model.entry.weeklyResetsAt, window: 7 * 86400)
                 }
-                if let proj = model.projection {
-                    ProjectionBanner(text: proj, pct: model.entry.fiveHour ?? 0)
+                if let f = model.fiveHourForecast {
+                    ForecastBanner(title: "5h", forecast: f)
+                }
+                // Неделю показываем, только когда есть повод: к сбросу будет 75 % и больше.
+                if let w = model.weeklyForecast,
+                   w.runsOutBeforeReset || (w.percentAtReset ?? 0) >= 75 {
+                    ForecastBanner(title: "Неделя", forecast: w)
                 }
                 if !model.entry.models.isEmpty {
                     ModelRows(models: model.entry.models,
                               weeklyResetsAt: model.entry.weeklyResetsAt)
+                }
+                if let extra = model.entry.extra {
+                    ExtraUsageSection(extra: extra)
                 }
                 if model.entry.surfaces.contains(where: { $0.share > 0 || $0.ofLimit > 0 }) {
                     WeekBreakdown(surfaces: model.entry.surfaces)
