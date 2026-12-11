@@ -56,6 +56,9 @@ enum KeychainReader {
     /// Password of a generic Keychain item via `security find-generic-password -w`.
     /// Gives up after `timeout` seconds: a locked Keychain can block `security`.
     private static func readSecret(service: String, account: String?) -> Data? {
+        // Checked per lookup: credentials() tries several items, and after one
+        // timeout the rest would hang just the same.
+        if let until = cooldown.value, until > Date() { return nil }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
         var args = ["find-generic-password", "-s", service]

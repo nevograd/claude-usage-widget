@@ -286,15 +286,18 @@ enum ClaudeAPI {
 
 enum MenuBarTitle {
     /// "8%" или "8% (34)": 5h крупно, неделя мелким шрифтом в скобках;
-    /// цвета — по уровню каждого лимита.
-    static func make(_ e: UsageEntry, colored: Bool, showWeekly: Bool) -> NSAttributedString? {
+    /// цвета — по уровню каждого лимита. Устаревшие данные (обновить не удалось)
+    /// показываются серым, чтобы старый процент не выглядел актуальным.
+    static func make(_ e: UsageEntry, colored: Bool, showWeekly: Bool,
+                     stale: Bool = false) -> NSAttributedString? {
         guard let five = e.fiveHour else { return nil }
         let main = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
         let small = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
         let s = NSMutableAttributedString()
         func part(_ text: String, _ font: NSFont, _ pct: Int?) {
             var a: [NSAttributedString.Key: Any] = [.font: font]
-            if colored, let pct { a[.foregroundColor] = NSColor(Color.usage(pct)) }
+            if stale { a[.foregroundColor] = NSColor.secondaryLabelColor }
+            else if colored, let pct { a[.foregroundColor] = NSColor(Color.usage(pct)) }
             s.append(NSAttributedString(string: text, attributes: a))
         }
         part("\(five)%", main, five)
@@ -306,11 +309,16 @@ enum MenuBarTitle {
         return s
     }
 
-    static func tooltip(_ e: UsageEntry) -> String {
+    static func tooltip(_ e: UsageEntry, staleError: String? = nil) -> String {
         var parts: [String] = []
         if let f = e.fiveHour { parts.append("5 ч: \(f)%") }
         if let w = e.weekly { parts.append("неделя: \(w)%") }
-        return parts.isEmpty ? "Claude Usage" : "Claude Usage — " + parts.joined(separator: ", ")
+        var text = parts.isEmpty ? "Claude Usage" : "Claude Usage — " + parts.joined(separator: ", ")
+        if let staleError {
+            let reason = staleError.split(separator: "\n").first.map(String.init) ?? staleError
+            text += "\nДанные от \(e.date.formatted(date: .omitted, time: .shortened)): \(reason)"
+        }
+        return text
     }
 }
 
