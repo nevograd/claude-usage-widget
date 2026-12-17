@@ -38,31 +38,39 @@ struct ResetLabel: View {
     let resetsAt: Date?
     let fontSize: CGFloat
 
-    private var countdown: String {
-        guard let d = resetsAt else { return "?" }
-        let s = max(0, Int(d.timeIntervalSinceNow))
+    static func countdown(to d: Date?, now: Date) -> String {
+        guard let d else { return "?" }
+        let s = max(0, Int(d.timeIntervalSince(now)))
         if s == 0 { return "сейчас" }
         let h = s / 3600, m = (s % 3600) / 60
         return h > 0 ? "\(h)ч \(m)м" : "\(m)м"
     }
 
-    private var exact: String {
-        guard let d = resetsAt else { return "" }
+    static func exact(_ d: Date?, now: Date) -> String {
+        guard let d else { return "" }
         let f = DateFormatter()
         f.locale = Locale(identifier: "ru_RU")
-        f.dateFormat = Calendar.current.isDateInToday(d) ? "HH:mm" : "d MMM, HH:mm"
+        f.dateFormat = Calendar.current.isDate(d, inSameDayAs: now) ? "HH:mm" : "d MMM, HH:mm"
         return f.string(from: d)
     }
 
+    // Отсчёт зависит от текущего времени, а не только от `resetsAt`. Без
+    // TimelineView SwiftUI не перерисовывает подпись, пока `resetsAt` прежний,
+    // и отсчёт застывает на моменте последней перерисовки (бывало на часы).
     var body: some View {
-        VStack(spacing: 1) {
-            HStack(spacing: 3) {
-                Image(systemName: "clock").font(.system(size: fontSize - 1))
-                Text("сброс \(countdown)").font(.system(size: fontSize, design: .monospaced))
-            }
-            .foregroundStyle(.secondary)
-            if !exact.isEmpty {
-                Text(exact).font(.system(size: fontSize - 1)).foregroundStyle(.tertiary)
+        TimelineView(.everyMinute) { context in
+            let now = context.date
+            let exact = Self.exact(resetsAt, now: now)
+            VStack(spacing: 1) {
+                HStack(spacing: 3) {
+                    Image(systemName: "clock").font(.system(size: fontSize - 1))
+                    Text("сброс \(Self.countdown(to: resetsAt, now: now))")
+                        .font(.system(size: fontSize, design: .monospaced))
+                }
+                .foregroundStyle(.secondary)
+                if !exact.isEmpty {
+                    Text(exact).font(.system(size: fontSize - 1)).foregroundStyle(.tertiary)
+                }
             }
         }
     }
