@@ -114,21 +114,185 @@ func projectLabel(from dirName: String) -> String {
     return s.isEmpty ? "—" : s
 }
 
-// MARK: - Analyzer (parses ~/.claude/projects/**/*.jsonl)
+// MARK: - Log index (reads ~/.claude/projects/**/*.jsonl incrementally)
+
+/// One model reply from a Claude Code log.
+struct LogRecord: Sendable {
+    let date: Date
+    let model: String           // display name
+    let input: Int
+    let output: Int
+    let cacheRead: Int
+    let cacheWrite: Int
+}
+
+/// Keeps parsed records in memory and reads only what was appended to the logs
+/// since the last call: they grow to gigabytes, and re-reading everything on
+/// every refresh kept several CPU cores busy.
+actor LogIndex {
+    static let shared = LogIndex(root: ConfigLocation.dir.appendingPathComponent("projects", isDirectory: true))
+
+    private struct FileState {
+        var inode: UInt64
+        var size: Int64
+        var mtime: TimeInterval
+        var offset: UInt64 = 0      // everything before it is parsed
+        var tail = Data()           // last bytes before `offset`, to notice a rewritten file
+        var records: [LogRecord] = []
+    }
+
+    private static let window = 30          // days
+    private static let chunkSize = 4 << 20
+    private static let tailSize = 64
+
+    private let root: URL
+    private var files: [String: FileState] = [:]
+    private(set) var bytesRead: UInt64 = 0
+
+    private let iso: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
+
+    init(root: URL) { self.root = root }
+
+    func report(now: Date = Date()) -> CostReport {
+        guard let paths = try? FileManager.default.subpathsOfDirectory(atPath: root.path) else {
+            return .empty
+        }
+        let cutoff = Calendar.current.date(byAdding: .day, value: -Self.window, to: now) ?? now
+
+        var current: [String: FileState] = [:]
+        var logs: [(path: String, records: [LogRecord])] = []
+        for rel in paths where rel.hasSuffix(".jsonl") {
+            guard let state = update(rel, cutoff: cutoff) else { continue }
+            current[rel] = state
+            logs.append((rel, state.records))
+        }
+        files = current     // deleted and outdated logs are dropped here
+        return CostAnalyzer.report(logs, cutoff: cutoff, now: now)
+    }
+
+    /// Current state of one log, reading whatever was added to it.
+    /// nil when the file is gone or was last written before `cutoff`.
+    private func update(_ rel: String, cutoff: Date) -> FileState? {
+        let path = root.appendingPathComponent(rel).path
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        let mtime = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9
+        guard mtime >= cutoff.timeIntervalSince1970 else { return nil }
+
+        let old = files[rel]
+        if let old, old.inode == st.st_ino, old.size == st.st_size, old.mtime == mtime { return old }
+
+        guard let fh = FileHandle(forReadingAtPath: path) else { return old }
+        defer { try? fh.close() }
+
+        var state = FileState(inode: st.st_ino, size: st.st_size, mtime: mtime)
+        if let old, old.inode == st.st_ino, UInt64(st.st_size) >= old.offset, matchesTail(fh, old) {
+            state.offset = old.offset
+            state.tail = old.tail
+            state.records = old.records.filter { $0.date >= cutoff }
+        }
+        do { try read(fh, into: &state, cutoff: cutoff) } catch { return old }
+        return state
+    }
+
+    /// True when the already parsed part of the file still ends the same way.
+    private func matchesTail(_ fh: FileHandle, _ old: FileState) -> Bool {
+        guard !old.tail.isEmpty else { return true }
+        guard (try? fh.seek(toOffset: old.offset - UInt64(old.tail.count))) != nil,
+              let bytes = try? fh.read(upToCount: old.tail.count) else { return false }
+        return bytes == old.tail
+    }
+
+    private func read(_ fh: FileHandle, into state: inout FileState, cutoff: Date) throws {
+        try fh.seek(toOffset: state.offset)
+        var buffer = Data()
+        var atEnd = false
+        while !atEnd {
+            try autoreleasepool {
+                if let chunk = try fh.read(upToCount: Self.chunkSize), !chunk.isEmpty {
+                    bytesRead += UInt64(chunk.count)
+                    buffer.append(chunk)
+                } else {
+                    atEnd = true
+                }
+                let used = parse(buffer, atEnd: atEnd, into: &state.records, cutoff: cutoff)
+                guard used > 0 else { return }
+                state.offset += UInt64(used)
+                state.tail = Data((state.tail + buffer.prefix(used).suffix(Self.tailSize)).suffix(Self.tailSize))
+                buffer = Data(buffer.dropFirst(used))
+            }
+        }
+    }
+
+    /// Parses complete lines and returns how many bytes they took. At the end of
+    /// the file a last line without a newline counts too if it is complete JSON;
+    /// otherwise it is still being written and will be read next time.
+    private func parse(_ buffer: Data, atEnd: Bool, into records: inout [LogRecord], cutoff: Date) -> Int {
+        buffer.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Int in
+            guard let base = raw.baseAddress else { return 0 }
+            var start = 0
+            while start < raw.count {
+                let line = base + start
+                let rest = raw.count - start
+                if let nl = memchr(line, 0x0A, rest) {
+                    let length = UnsafeRawPointer(nl) - line
+                    if let obj = Self.usageObject(line, length), let r = record(obj, cutoff: cutoff) {
+                        records.append(r)
+                    }
+                    start += length + 1
+                } else {
+                    if atEnd, let obj = Self.usageObject(line, rest) {
+                        if let r = record(obj, cutoff: cutoff) { records.append(r) }
+                        start = raw.count
+                    }
+                    break
+                }
+            }
+            return start
+        }
+    }
+
+    /// Decodes a line only if it mentions "usage": most of the log volume is tool
+    /// output, and decoding it as JSON is what used to take minutes.
+    private static func usageObject(_ line: UnsafeRawPointer, _ length: Int) -> [String: Any]? {
+        let key: StaticString = "\"usage\""
+        guard length > 0, memmem(line, length, key.utf8Start, key.utf8CodeUnitCount) != nil else { return nil }
+        return (try? JSONSerialization.jsonObject(with: Data(bytes: line, count: length))) as? [String: Any]
+    }
+
+    private func record(_ obj: [String: Any], cutoff: Date) -> LogRecord? {
+        guard let msg = obj["message"] as? [String: Any],
+              let usage = msg["usage"] as? [String: Any],
+              let model = msg["model"] as? String,
+              !ModelName.isSynthetic(model),
+              let ts = obj["timestamp"] as? String,
+              let date = iso.date(from: ts) ?? isoPlain.date(from: ts),
+              date >= cutoff
+        else { return nil }
+        return LogRecord(date: date, model: ModelName.displayName(for: model),
+                         input:      (usage["input_tokens"] as? Int) ?? 0,
+                         output:     (usage["output_tokens"] as? Int) ?? 0,
+                         cacheRead:  (usage["cache_read_input_tokens"] as? Int) ?? 0,
+                         cacheWrite: (usage["cache_creation_input_tokens"] as? Int) ?? 0)
+    }
+}
+
+// MARK: - Analyzer (totals over parsed logs, CSV export)
 
 enum CostAnalyzer {
 
-    /// Runs on a background thread; pure function, safe to call off the main actor.
-    static func analyze() -> CostReport {
-        let projects = ConfigLocation.dir.appendingPathComponent("projects", isDirectory: true)
-        let fm = FileManager.default
-        guard let files = try? fm.subpathsOfDirectory(atPath: projects.path) else {
-            return .empty
-        }
-
+    /// Totals over `logs` (path relative to ~/.claude/projects + its records).
+    static func report(_ logs: [(path: String, records: [LogRecord])], cutoff: Date, now: Date) -> CostReport {
         let cal = Calendar.current
-        let now = Date()
-        let cutoff = cal.date(byAdding: .day, value: -30, to: now) ?? now
         let todayStart = cal.startOfDay(for: now)
 
         // accumulators
@@ -137,63 +301,31 @@ enum CostAnalyzer {
         var tokens30d = TokenStats.empty
         var tokensToday = TokenStats.empty
         var sessions: [Session] = []
-        var seenTimestamps = Set<String>()   // deduplication
+        var seen = Set<Date>()      // deduplication: resumed sessions repeat old lines
 
-        let iso = ISO8601DateFormatter()
-        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        let isoPlain = ISO8601DateFormatter()
-        isoPlain.formatOptions = [.withInternetDateTime]
-
-        for rel in files where rel.hasSuffix(".jsonl") {
-            let url = projects.appendingPathComponent(rel)
-            guard let content = try? String(contentsOf: url, encoding: .utf8) else { continue }
-
+        for (rel, records) in logs {
             // per-session (per-file) accumulators
             var sMsgs = 0
             var sStart: Date?, sEnd: Date?
             var sModels: [String] = []
             var sTokens = TokenStats.empty
 
-            content.enumerateLines { line, _ in
-                guard !line.isEmpty,
-                      let data = line.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let msg = obj["message"] as? [String: Any],
-                      let usage = msg["usage"] as? [String: Any],
-                      let model = msg["model"] as? String,
-                      !ModelName.isSynthetic(model)
-                else { return }
-
-                // timestamp — parse and deduplicate
-                guard let ts = obj["timestamp"] as? String,
-                      !seenTimestamps.contains(ts),
-                      let date = iso.date(from: ts) ?? isoPlain.date(from: ts),
-                      date >= cutoff
-                else { return }
-                seenTimestamps.insert(ts)
-
-                let inp    = (usage["input_tokens"] as? Int) ?? 0
-                let out    = (usage["output_tokens"] as? Int) ?? 0
-                let cWrite = (usage["cache_creation_input_tokens"] as? Int) ?? 0
-                let cRead  = (usage["cache_read_input_tokens"] as? Int) ?? 0
-
-                let key = ModelName.displayName(for: model)
-                byModel[key] = (byModel[key] ?? .empty)
-                    .adding(input: inp, output: out, cacheRead: cRead, cacheWrite: cWrite)
-
-                let day = cal.startOfDay(for: date)
-                byDay[day, default: 0] += inp + out + cRead + cWrite
-                tokens30d = tokens30d.adding(input: inp, output: out, cacheRead: cRead, cacheWrite: cWrite)
-                if day == todayStart {
-                    tokensToday = tokensToday.adding(input: inp, output: out, cacheRead: cRead, cacheWrite: cWrite)
+            for r in records where r.date >= cutoff && seen.insert(r.date).inserted {
+                func add(_ t: TokenStats) -> TokenStats {
+                    t.adding(input: r.input, output: r.output, cacheRead: r.cacheRead, cacheWrite: r.cacheWrite)
                 }
+                byModel[r.model] = add(byModel[r.model] ?? .empty)
+                let day = cal.startOfDay(for: r.date)
+                byDay[day, default: 0] += r.input + r.output + r.cacheRead + r.cacheWrite
+                tokens30d = add(tokens30d)
+                if day == todayStart { tokensToday = add(tokensToday) }
 
                 // session-level
                 sMsgs += 1
-                sTokens = sTokens.adding(input: inp, output: out, cacheRead: cRead, cacheWrite: cWrite)
-                if sStart == nil || date < sStart! { sStart = date }
-                if sEnd == nil   || date > sEnd!   { sEnd = date }
-                if !sModels.contains(key) { sModels.append(key) }
+                sTokens = add(sTokens)
+                if sStart == nil || r.date < sStart! { sStart = r.date }
+                if sEnd == nil   || r.date > sEnd!   { sEnd = r.date }
+                if !sModels.contains(r.model) { sModels.append(r.model) }
             }
 
             if sMsgs > 0, let start = sStart, let end = sEnd {

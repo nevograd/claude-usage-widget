@@ -25,7 +25,10 @@ enum KeychainReader {
     struct Credentials: Sendable {
         let token: String
         let expiresAt: Date?
+        /// End of the sign-in itself: after it only `claude auth login` helps.
+        var loginExpiresAt: Date? = nil
         var isExpired: Bool { expiresAt.map { $0 < Date() } ?? false }
+        var isLoginExpired: Bool { loginExpiresAt.map { $0 < Date() } ?? false }
     }
 
     /// Returns the OAuth access token from the system Keychain, or nil if not found.
@@ -100,7 +103,8 @@ enum KeychainReader {
             // { "claudeAiOauth": { "accessToken": "sk-ant-oat01-...", "expiresAt": 1765000000000 } }
             if let oauth = json["claudeAiOauth"] as? [String: Any],
                let tok = oauth["accessToken"] as? String, !tok.isEmpty {
-                return Credentials(token: tok, expiresAt: expiry(oauth["expiresAt"]))
+                return Credentials(token: tok, expiresAt: expiry(oauth["expiresAt"]),
+                                   loginExpiresAt: expiry(oauth["refreshTokenExpiresAt"]))
             }
             // { "accessToken": "sk-ant-oat01-..." }
             if let tok = json["accessToken"] as? String, !tok.isEmpty {
@@ -156,10 +160,12 @@ enum SessionRenewer {
     }
 
     /// Fires a minimal Haiku request. Returns false if claude CLI is missing.
-    /// `completion` runs on a background thread when the process exits.
+    /// `completion` runs exactly once, on a background thread, when the process
+    /// exits; a process still running after `timeout` seconds is killed.
     @discardableResult
-    static func renew(completion: ((Bool) -> Void)? = nil) -> Bool {
-        guard let path = claudePath() else { completion?(false); return false }
+    static func renew(path: String? = claudePath(), timeout: TimeInterval = 90,
+                      completion: ((Bool) -> Void)? = nil) -> Bool {
+        guard let path else { completion?(false); return false }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
@@ -175,7 +181,73 @@ enum SessionRenewer {
         p.terminationHandler = { proc in completion?(proc.terminationStatus == 0) }
 
         do { try p.run() } catch { completion?(false); return false }
+
+        let queue = DispatchQueue.global(qos: .utility)
+        queue.asyncAfter(deadline: .now() + timeout) {
+            guard p.isRunning else { return }
+            p.terminate()
+            queue.asyncAfter(deadline: .now() + 5) {
+                if p.isRunning { kill(p.processIdentifier, SIGKILL) }
+            }
+        }
         return true
+    }
+}
+
+// MARK: - Token refresh
+// The access token lives about 8 hours. Claude Code renews it in the Keychain
+// only when the `claude` CLI runs; the desktop app does not touch that entry.
+// So when the token has expired, the widget runs the CLI itself.
+
+actor TokenRefresher {
+    static let shared = TokenRefresher()
+
+    enum Outcome {
+        case refreshed(KeychainReader.Credentials)
+        /// The sign-in is over: `claude` cannot renew the token any more.
+        case loginExpired
+        case noCLI
+        case failed(retryAt: Date)
+    }
+
+    private let hasCLI: @Sendable () -> Bool
+    private let runCLI: @Sendable () async -> Void
+    private let read: @Sendable () async -> KeychainReader.Credentials?
+    private var failures = 0
+    private var nextAttempt: Date = .distantPast
+
+    init(hasCLI: @escaping @Sendable () -> Bool = { SessionRenewer.claudePath() != nil },
+         runCLI: @escaping @Sendable () async -> Void = {
+             await withCheckedContinuation { c in
+                 SessionRenewer.renew { _ in c.resume() }
+             }
+         },
+         read: @escaping @Sendable () async -> KeychainReader.Credentials? = {
+             await Task.detached(priority: .utility) { KeychainReader.credentials() }.value
+         }) {
+        self.hasCLI = hasCLI
+        self.runCLI = runCLI
+        self.read = read
+    }
+
+    /// Runs `claude` once and re-reads the Keychain. After a failure waits
+    /// 5, 10, 20… minutes (60 at most) before running it again.
+    func refresh(_ expired: KeychainReader.Credentials, now: Date = Date()) async -> Outcome {
+        if expired.isLoginExpired { return .loginExpired }
+        guard hasCLI() else { return .noCLI }
+        guard now >= nextAttempt else { return .failed(retryAt: nextAttempt) }
+
+        await runCLI()
+        // The Keychain decides, not the exit code: with the usage limit reached
+        // `claude` fails, but it has already renewed the token by then.
+        if let fresh = await read(), !fresh.isExpired {
+            failures = 0
+            nextAttempt = .distantPast
+            return .refreshed(fresh)
+        }
+        failures += 1
+        nextAttempt = now.addingTimeInterval(min(60, 5 * pow(2, Double(failures - 1))) * 60)
+        return .failed(retryAt: nextAttempt)
     }
 }
 

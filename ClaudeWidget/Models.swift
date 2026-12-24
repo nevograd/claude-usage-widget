@@ -105,20 +105,13 @@ enum ClaudeAPI {
     static func fetch() async -> Result<UsageEntry, FetchError> {
         // 1. Keychain (claude auth login) — автоматически, без конфига
         // 2. Ручной конфиг ~/.claude/claude-usage-widget.json
+        // 3. Истёкший токен из Keychain — обновить через claude и повторить
         // Чтение Связки ключей может зависнуть на несколько секунд, поэтому не на главном потоке.
         let keychain = await Task.detached(priority: .utility) { KeychainReader.credentials() }.value
 
         var tokens: [String] = []
-        var expiredError: FetchError?
-        if let c = keychain {
-            if c.isExpired {
-                // Запрос с истёкшим токеном всё равно вернёт 401; Claude Code
-                // обновляет токен сам, когда его запускают.
-                expiredError = .expired(c.expiresAt)
-            } else {
-                tokens.append(c.token)
-            }
-        }
+        // Истёкший токен не отправляем: запрос всё равно вернёт 401.
+        if let c = keychain, !c.isExpired { tokens.append(c.token) }
         if let data = try? Data(contentsOf: ConfigLocation.config),
            let cfg  = try? JSONDecoder().decode(WidgetConfig.self, from: data),
            let tok = cfg.oauthToken, !tok.isEmpty,
@@ -126,7 +119,7 @@ enum ClaudeAPI {
 
         // Если ни один токен не сработал, показываем причину по первому
         // (из Связки ключей): она актуальнее ручного токена.
-        var firstError: FetchError? = expiredError
+        var firstError: FetchError?
         for tok in tokens {
             switch await fetchOAuth(tok) {
             case .success(let e): return .success(e)
@@ -134,6 +127,17 @@ enum ClaudeAPI {
                 // 429 относится ко всему аккаунту: другой токен не поможет.
                 if f.retryAfter != nil { return .failure(f) }
                 firstError = firstError ?? f
+            }
+        }
+
+        if let c = keychain, c.isExpired {
+            switch await TokenRefresher.shared.refresh(c) {
+            case .refreshed(let fresh): return await fetchOAuth(fresh.token)
+            case .loginExpired:         return .failure(.loginExpired(c.loginExpiresAt))
+            case .noCLI:                return .failure(.expired(c.expiresAt, hint: "Запусти claude, он обновит токен."))
+            case .failed(let retryAt):
+                let time = retryAt.formatted(date: .omitted, time: .shortened)
+                return .failure(.expired(c.expiresAt, hint: "Обновить его через claude не удалось, повтор после \(time).\nЕсли не поможет: «claude auth login»."))
             }
         }
         return .failure(firstError ?? FetchError(message: "Токен не найден.\nВойди через «claude auth login»\nили укажи токен в настройках."))
@@ -156,14 +160,19 @@ enum ClaudeAPI {
             }
         }
 
-        static func expired(_ date: Date?) -> FetchError {
-            var when = ""
-            if let date {
-                let f = DateFormatter()
-                f.dateStyle = .short; f.timeStyle = .short
-                when = " (\(f.string(from: date)))"
-            }
-            return FetchError(message: "Токен Claude Code истёк\(when).\nЗапусти claude, он обновит токен.")
+        static func expired(_ date: Date?, hint: String) -> FetchError {
+            FetchError(message: "Токен Claude Code истёк\(when(date)).\n\(hint)")
+        }
+
+        static func loginExpired(_ date: Date?) -> FetchError {
+            FetchError(message: "Вход в Claude Code закончился\(when(date)).\nВойди заново: «claude auth login».")
+        }
+
+        private static func when(_ date: Date?) -> String {
+            guard let date else { return "" }
+            let f = DateFormatter()
+            f.dateStyle = .short; f.timeStyle = .short
+            return " (\(f.string(from: date)))"
         }
     }
 
@@ -455,11 +464,16 @@ final class UsageModel: ObservableObject {
         await analyzeCost()
     }
 
+    private var isAnalyzing = false
+
+    /// Один разбор за раз: пропущенные изменения подхватит следующее обновление.
     func analyzeCost() async {
-        let report = await Task.detached(priority: .utility) {
-            CostAnalyzer.analyze()
+        if isAnalyzing { return }
+        isAnalyzing = true
+        defer { isAnalyzing = false }
+        cost = await Task.detached(priority: .utility) {
+            await LogIndex.shared.report()
         }.value
-        cost = report
     }
 }
 
