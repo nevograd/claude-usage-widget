@@ -30,8 +30,8 @@ mkdir -p "$APP/Contents/Resources"
 # Копируем Info.plist
 cp "$SRC/Info.plist" "$APP/Contents/Info.plist"
 
-# SDK путь. В Command Line Tools для macOS 27 нет плагина SwiftUIMacros
-# (@State там макрос) — поэтому берём последний SDK 26.x, если он есть.
+# SDK путь. Берём последний SDK 26.x, если он есть, иначе системный: код собирается
+# и с SDK 27, пока в нём нет @State (там это макрос, а его плагин есть только в Xcode).
 SDK=$(ls -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.*.sdk 2>/dev/null | sort -V | tail -1)
 [ -n "$SDK" ] || SDK=$(xcrun --sdk macosx --show-sdk-path)
 info "SDK: $SDK"

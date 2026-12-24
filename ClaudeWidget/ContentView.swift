@@ -332,10 +332,17 @@ struct WeekBreakdown: View {
 
 // MARK: - Popover root
 
+// Состояние экранов хранится в ObservableObject, а не в @State: в SDK 27 @State
+// это макрос, а его плагина в Command Line Tools нет, и сборка без Xcode падает.
+@MainActor
+private final class PopoverState: ObservableObject {
+    @Published var showSettings = false
+    @Published var overviewHeight: CGFloat = 0
+}
+
 struct PopoverView: View {
     @ObservedObject var model: UsageModel
-    @State private var showSettings = false
-    @State private var overviewHeight: CGFloat = 0
+    @StateObject private var ui = PopoverState()
 
     // Попап не должен быть выше экрана, иначе верх (кольца) обрезается.
     // ~120pt оставляем на шапку, футер, стрелку попапа и отступ от Dock.
@@ -349,16 +356,16 @@ struct PopoverView: View {
             header
             Divider().opacity(0.4)
             Group {
-                if showSettings {
+                if ui.showSettings {
                     SettingsView(model: model, settings: model.settings)
                 } else {
                     ScrollView(.vertical) {
                         overview
                             .onGeometryChange(for: CGFloat.self) { $0.size.height } action: {
-                                overviewHeight = $0
+                                ui.overviewHeight = $0
                             }
                     }
-                    .frame(height: overviewHeight > 0 ? min(overviewHeight, maxOverviewHeight) : nil)
+                    .frame(height: ui.overviewHeight > 0 ? min(ui.overviewHeight, maxOverviewHeight) : nil)
                 }
             }
             Divider().opacity(0.4)
@@ -398,11 +405,11 @@ struct PopoverView: View {
             }
             .buttonStyle(.plain).disabled(model.isLoading)
             Button {
-                withAnimation(.easeInOut(duration: 0.2)) { showSettings.toggle() }
+                withAnimation(.easeInOut(duration: 0.2)) { ui.showSettings.toggle() }
             } label: {
-                Image(systemName: showSettings ? "chart.pie.fill" : "gearshape.fill")
+                Image(systemName: ui.showSettings ? "chart.pie.fill" : "gearshape.fill")
                     .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(showSettings ? Color.accentColor : Color.secondary)
+                    .foregroundStyle(ui.showSettings ? Color.accentColor : Color.secondary)
             }
             .buttonStyle(.plain)
         }
@@ -424,7 +431,7 @@ struct PopoverView: View {
                         .font(.system(size: 10)).foregroundStyle(.tertiary)
                 }
                 Button("Открыть настройки") {
-                    withAnimation { showSettings = true }
+                    withAnimation { ui.showSettings = true }
                 }
                 .font(.system(size: 11))
             }
@@ -490,13 +497,18 @@ struct PopoverView: View {
 
 // MARK: - Settings
 
+@MainActor
+private final class SettingsForm: ObservableObject {
+    @Published var launchAtLogin = LoginItem.isEnabled
+    @Published var token = ""
+    @Published var tokenSaved = false
+    @Published var exportMsg: String?
+}
+
 struct SettingsView: View {
     @ObservedObject var model: UsageModel
     @ObservedObject var settings: AppSettings
-    @State private var launchAtLogin = LoginItem.isEnabled
-    @State private var token: String = ""
-    @State private var tokenSaved = false
-    @State private var exportMsg: String?
+    @StateObject private var form = SettingsForm()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -548,11 +560,11 @@ struct SettingsView: View {
 
             // Launch at login
             section("Система") {
-                Toggle(isOn: $launchAtLogin) {
+                Toggle(isOn: $form.launchAtLogin) {
                     Text("Запускать при входе").font(.system(size: 11))
                 }
                 .toggleStyle(.switch).controlSize(.mini)
-                .onChange(of: launchAtLogin) { _, newValue in
+                .onChange(of: form.launchAtLogin) { _, newValue in
                     LoginItem.set(newValue)
                 }
             }
@@ -576,16 +588,16 @@ struct SettingsView: View {
             section("Данные") {
                 Button {
                     if let url = CostAnalyzer.exportCSV(model.cost) {
-                        exportMsg = "→ \(url.lastPathComponent)"
+                        form.exportMsg = "→ \(url.lastPathComponent)"
                     } else {
-                        exportMsg = "Ошибка экспорта"
+                        form.exportMsg = "Ошибка экспорта"
                     }
                 } label: {
                     Label("Экспорт в CSV", systemImage: "square.and.arrow.up")
                         .font(.system(size: 11))
                 }
                 .disabled(!model.cost.hasData)
-                if let exportMsg {
+                if let exportMsg = form.exportMsg {
                     Text(exportMsg).font(.system(size: 9, design: .monospaced)).foregroundStyle(.green)
                 }
             }
@@ -595,19 +607,19 @@ struct SettingsView: View {
                 Text("Токен подтягивается автоматически из Keychain после «claude auth login». Заполни вручную только если автоматически не работает.")
                     .font(.system(size: 9)).foregroundStyle(.tertiary)
                     .fixedSize(horizontal: false, vertical: true)
-                SecureField("sk-ant-oat01-… (опционально)", text: $token)
+                SecureField("sk-ant-oat01-… (опционально)", text: $form.token)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 10, design: .monospaced))
                 HStack {
                     Button("Сохранить") {
                         var cfg = ConfigWriter.read()
-                        cfg.oauthToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+                        cfg.oauthToken = form.token.trimmingCharacters(in: .whitespacesAndNewlines)
                         ConfigWriter.write(cfg)
-                        tokenSaved = true
+                        form.tokenSaved = true
                         Task { await model.refresh() }
                     }
-                    .font(.system(size: 11)).disabled(token.isEmpty)
-                    if tokenSaved {
+                    .font(.system(size: 11)).disabled(form.token.isEmpty)
+                    if form.tokenSaved {
                         Label("Сохранено", systemImage: "checkmark.circle.fill")
                             .font(.system(size: 10)).foregroundStyle(.green)
                     }
@@ -616,7 +628,7 @@ struct SettingsView: View {
         }
         .padding(14)
         .onAppear {
-            token = ConfigWriter.read().oauthToken ?? ""
+            form.token = ConfigWriter.read().oauthToken ?? ""
         }
     }
 
